@@ -53,7 +53,7 @@ const DEFAULT_TICK_INTERVAL_MS = 30_000;
 const DEFAULT_JOB_TIMEOUT_MS = 5 * 60 * 1_000;
 
 /** Maximum number of concurrent job executions across all plugins. */
-const DEFAULT_MAX_CONCURRENT_JOBS = 10;
+const DEFAULT_MAX_CONCURRENT_JOBS = 1;
 
 // ---------------------------------------------------------------------------
 // Types

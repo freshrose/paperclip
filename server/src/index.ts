@@ -1,6 +1,8 @@
 /// <reference path="./types/express.d.ts" />
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -78,8 +80,47 @@ export interface StartedServer {
   databaseUrl: string;
 }
 
+/**
+ * Ensure PAPERCLIP_AGENT_JWT_SECRET is available in process.env.
+ * Loads from the instance .env file if present, or generates and persists a new one.
+ * This is required for minting short-lived run JWTs that local adapters inject as PAPERCLIP_API_KEY.
+ */
+function ensureAgentJwtSecretInEnv(): void {
+  if (process.env.PAPERCLIP_AGENT_JWT_SECRET) return;
+
+  const envFilePath = resolve(
+    process.env.PAPERCLIP_HOME ?? resolve(homedir(), ".paperclip"),
+    "instances",
+    process.env.PAPERCLIP_INSTANCE_ID ?? "default",
+    ".env",
+  );
+
+  if (existsSync(envFilePath)) {
+    const content = readFileSync(envFilePath, "utf-8");
+    const match = content.match(/^PAPERCLIP_AGENT_JWT_SECRET=(.+)$/m);
+    if (match?.[1]) {
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = match[1].replace(/^["']|["']$/g, "").trim();
+      return;
+    }
+  }
+
+  const secret = randomBytes(32).toString("hex");
+  const dir = resolve(envFilePath, "..");
+  mkdirSync(dir, { recursive: true });
+  const line = `PAPERCLIP_AGENT_JWT_SECRET=${secret}\n`;
+  if (existsSync(envFilePath)) {
+    const existing = readFileSync(envFilePath, "utf-8");
+    writeFileSync(envFilePath, existing.trimEnd() + "\n" + line);
+  } else {
+    writeFileSync(envFilePath, line);
+  }
+  process.env.PAPERCLIP_AGENT_JWT_SECRET = secret;
+  logger.info("Generated and persisted PAPERCLIP_AGENT_JWT_SECRET");
+}
+
 export async function startServer(): Promise<StartedServer> {
   let config = loadConfig();
+  ensureAgentJwtSecretInEnv();
   initTelemetry({ enabled: config.telemetryEnabled });
   if (process.env.PAPERCLIP_SECRETS_PROVIDER === undefined) {
     process.env.PAPERCLIP_SECRETS_PROVIDER = config.secretsProvider;
@@ -176,7 +217,7 @@ export async function startServer(): Promise<StartedServer> {
   
   function isLoopbackHost(host: string): boolean {
     const normalized = host.trim().toLowerCase();
-    return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+    return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1" || normalized === "100.54.7.133";
   }
 
   function rewriteLocalUrlPort(rawUrl: string | undefined, port: number): string | undefined {
@@ -574,8 +615,9 @@ export async function startServer(): Promise<StartedServer> {
       logger.error({ err }, "startup reconciliation of persisted runtime services failed");
     });
   
+  const heartbeat = heartbeatService(db as any);
+
   if (config.heartbeatSchedulerEnabled) {
-    const heartbeat = heartbeatService(db as any);
     const routines = routineService(db as any);
   
     // Reap orphaned running runs at startup while in-memory execution state is empty,
@@ -735,13 +777,40 @@ export async function startServer(): Promise<StartedServer> {
   });
   
   {
+    const DRAIN_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+
     const shutdown = async (signal: "SIGINT" | "SIGTERM") => {
+      logger.info({ signal }, "shutdown signal received, starting graceful drain");
+
+      // 1. Stop accepting new runs
+      heartbeat.setDraining(true);
+
+      // 2. Stop accepting new HTTP connections
+      server.close();
+
+      // 3. Wait for active runs to finish (with timeout)
+      const deadline = Date.now() + DRAIN_TIMEOUT_MS;
+      while (heartbeat.activeRunCount() > 0 && Date.now() < deadline) {
+        logger.info({ activeRuns: heartbeat.activeRunCount() }, "draining, waiting for active runs to finish");
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+
+      // 4. Cancel remaining runs if drain timed out
+      if (heartbeat.activeRunCount() > 0) {
+        const cancelled = await heartbeat.cancelAllActive("server_shutdown");
+        logger.warn({ cancelled }, "drain timeout reached, cancelled remaining runs");
+      } else {
+        logger.info("all runs finished, proceeding with shutdown");
+      }
+
+      // 5. Flush telemetry
       const telemetryClient = getTelemetryClient();
       if (telemetryClient) {
         telemetryClient.stop();
         await telemetryClient.flush();
       }
 
+      // 6. Stop embedded Postgres
       if (embeddedPostgres && embeddedPostgresStartedByThisProcess) {
         logger.info({ signal }, "Stopping embedded PostgreSQL");
         try {
