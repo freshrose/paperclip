@@ -1065,6 +1065,10 @@ function resolveNextSessionState(input: {
   };
 }
 
+/** Module-level state shared across all heartbeatService instances. */
+const activeRunExecutions = new Set<string>();
+let draining = false;
+
 export function heartbeatService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const getCurrentUserRedactionOptions = async () => ({
@@ -1077,7 +1081,6 @@ export function heartbeatService(db: Db) {
   const issuesSvc = issueService(db);
   const executionWorkspacesSvc = executionWorkspaceService(db);
   const workspaceOperationsSvc = workspaceOperationService(db);
-  const activeRunExecutions = new Set<string>();
   const budgetHooks = {
     cancelWorkForScope: cancelBudgetScopeWork,
   };
@@ -3343,6 +3346,10 @@ export function heartbeatService(db: Db) {
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}) {
+    if (draining) {
+      logger.info({ agentId }, "rejecting wakeup: server is draining");
+      return null;
+    }
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
     const contextSnapshot: Record<string, unknown> = { ...(opts.contextSnapshot ?? {}) };
@@ -4229,6 +4236,41 @@ export function heartbeatService(db: Db) {
         .orderBy(desc(heartbeatRuns.startedAt))
         .limit(1);
       return run ?? null;
+    },
+
+    setDraining: (value: boolean) => {
+      draining = value;
+    },
+
+    activeRunCount: () => activeRunExecutions.size,
+
+    cancelAllActive: async (reason = "server_shutdown") => {
+      const runs = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(inArray(heartbeatRuns.status, ["queued", "running"]));
+
+      for (const run of runs) {
+        await setRunStatus(run.id, "cancelled", {
+          finishedAt: new Date(),
+          error: reason,
+          errorCode: "cancelled",
+        });
+
+        await setWakeupStatus(run.wakeupRequestId, "cancelled", {
+          finishedAt: new Date(),
+          error: reason,
+        });
+
+        const running = runningProcesses.get(run.id);
+        if (running) {
+          running.child.kill("SIGTERM");
+          runningProcesses.delete(run.id);
+        }
+        await releaseIssueExecutionAndPromote(run);
+      }
+
+      return runs.length;
     },
   };
 }
